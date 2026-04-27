@@ -1,0 +1,1180 @@
+import pandas as pd
+import numpy as np
+import json
+import random
+from sklearn.model_selection import train_test_split, StratifiedKFold, GridSearchCV
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.naive_bayes import GaussianNB
+from sklearn.discriminant_analysis import LinearDiscriminantAnalysis as LDA
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
+from sklearn.decomposition import PCA
+import re
+import os
+from collections import defaultdict
+import joblib
+from datetime import datetime
+from scipy.interpolate import interp1d
+from scipy.ndimage import gaussian_filter1d
+
+
+# -------------------------- 数据增强模块 --------------------------
+class SpectralDataAugmenter:
+    """光谱数据增强器（仅用于训练集，模拟光谱测量噪声、基线漂移等真实场景）"""
+
+    def __init__(self, random_seed=42):
+        random.seed(random_seed)
+        np.random.seed(random_seed)
+
+    def add_gaussian_noise(self, spectrum, mean=0, var_range=(0.001, 0.01)):
+        """添加高斯噪声（模拟仪器测量噪声）"""
+        var = random.uniform(*var_range)
+        noise = np.random.normal(mean, var ** 0.5, spectrum.shape)
+        augmented = spectrum + noise
+        return np.clip(augmented, 0, None)  # 光谱强度非负
+
+    def add_baseline_drift(self, spectrum, drift_range=(0.05, 0.2)):
+        """添加基线漂移（模拟环境/仪器引起的基线偏移）"""
+        x = np.linspace(0, 1, len(spectrum))
+        drift_strength = random.uniform(*drift_range)
+        num_components = random.randint(1, 3)  # 1-3个正弦分量模拟平滑漂移
+        baseline = np.zeros_like(spectrum)
+
+        for _ in range(num_components):
+            freq = random.uniform(0.5, 3)
+            amp = random.uniform(0.3, 1) * drift_strength
+            baseline += amp * np.sin(2 * np.pi * freq * x + random.uniform(0, 2 * np.pi))
+
+        augmented = spectrum + baseline
+        return np.clip(augmented, 0, None)
+
+    def scale_intensity(self, spectrum, scale_range=(0.8, 1.2)):
+        """缩放光谱强度（模拟光照/灵敏度差异）"""
+        scale_factor = random.uniform(*scale_range)
+        augmented = spectrum * scale_factor
+        return np.clip(augmented, 0, None)
+
+    def random_crop(self, spectrum, crop_ratio_range=(0.8, 1.0)):
+        """随机裁剪+插值（模拟不同仪器扫描范围）"""
+        crop_ratio = random.uniform(*crop_ratio_range)
+        crop_length = int(len(spectrum) * crop_ratio)
+        start_idx = random.randint(0, len(spectrum) - crop_length)
+
+        # 裁剪后插值回原长度（保证特征维度不变）
+        cropped = spectrum[start_idx:start_idx + crop_length]
+        x_original = np.linspace(0, 1, len(spectrum))
+        x_cropped = np.linspace(0, 1, crop_length)
+        f = interp1d(x_cropped, cropped, kind='linear', fill_value="extrapolate")
+        return f(x_original)
+
+    def elastic_transform(self, spectrum, alpha_range=(5, 15), sigma=2):
+        """弹性变换（模拟峰位轻微偏移）"""
+        alpha = random.uniform(*alpha_range)
+        dx = np.random.normal(0, 1, len(spectrum))  # 随机位移场
+        dx = self._gaussian_filter1d(dx, sigma)  # 平滑位移场
+        dx = dx * alpha  # 缩放位移幅度
+
+        # 插值得到变换后光谱
+        x = np.arange(len(spectrum))
+        x_new = x + dx
+        f = interp1d(x, spectrum, kind='linear', fill_value="extrapolate")
+        return f(x_new)
+
+    def _gaussian_filter1d(self, x, sigma):
+        """1D高斯滤波（平滑位移场）"""
+        k = int(2 * np.ceil(2 * sigma) + 1)
+        kernel = np.exp(-(np.arange(k) - k // 2) ** 2 / (2 * sigma ** 2))
+        kernel = kernel / np.sum(kernel)
+        return np.convolve(x, kernel, mode='same')
+
+    def augment_single_sample(self, spectrum, prob=0.5):
+        """对单条光谱随机应用增强方法（每种方法应用概率50%）"""
+        augmented = np.copy(spectrum)
+        # 按概率应用增强（避免过度增强）
+        if random.random() < prob:
+            augmented = self.add_gaussian_noise(augmented)
+        if random.random() < prob:
+            augmented = self.add_baseline_drift(augmented)
+        if random.random() < prob:
+            augmented = self.scale_intensity(augmented)
+        if random.random() < prob:
+            augmented = self.random_crop(augmented)
+        if random.random() < prob:
+            augmented = self.elastic_transform(augmented)
+        return augmented
+
+    def augment_train_set(self, X_train, y_train, wavenumbers=None,
+                          augmentation_factor=2, minority_threshold=5,
+                          export_path=None):
+        """
+        仅增强训练集（重点增强少数类）并可选导出增强后的数据
+        :param X_train: 原始训练集特征
+        :param y_train: 原始训练集标签
+        :param wavenumbers: 波数（特征名），用于导出时保留列名
+        :param augmentation_factor: 基础增强倍数（1=不新增，2=新增1倍）
+        :param minority_threshold: 少数类判断阈值（样本数≤此值为少数类）
+        :param export_path: 增强后数据集导出路径（None则不导出）
+        :return: 增强后的训练集(X_train_aug, y_train_aug)
+        """
+        # 复制原始训练集（避免覆盖）
+        X_train_aug = np.copy(X_train)
+        y_train_aug = np.copy(y_train)
+
+        # 识别少数类（重点增强，解决类别不平衡）
+        unique_classes, class_counts = np.unique(y_train, return_counts=True)
+        class_count_dict = dict(zip(unique_classes, class_counts))
+        minority_classes = [cls for cls, cnt in class_count_dict.items() if cnt <= minority_threshold]
+        print(f"\n【数据增强】识别到少数类：{minority_classes}（样本数≤{minority_threshold}）")
+        print(f"【数据增强】原始训练集：{len(X_train)}个样本，增强倍数：基础{augmentation_factor}倍（少数类额外翻倍）")
+
+        # 对每个训练样本生成增强样本
+        for idx in range(len(X_train)):
+            original_sample = X_train[idx]
+            original_label = y_train[idx]
+
+            # 少数类增强倍数翻倍（缓解不平衡）
+            if original_label in minority_classes:
+                n_aug = augmentation_factor * 2
+            else:
+                n_aug = augmentation_factor
+
+            # 生成n_aug个增强样本并追加到训练集
+            for _ in range(n_aug):
+                aug_sample = self.augment_single_sample(original_sample)
+                X_train_aug = np.vstack([X_train_aug, aug_sample])
+                y_train_aug = np.append(y_train_aug, original_label)
+
+        print(f"【数据增强】完成：增强后训练集{len(X_train_aug)}个样本（新增{len(X_train_aug) - len(X_train)}个）")
+
+        # 导出增强后的训练集
+        if export_path:
+            # 创建导出目录
+            os.makedirs(export_path, exist_ok=True)
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            export_file = os.path.join(export_path, f"augmented_training_set_{timestamp}.xlsx")
+
+            # 构建DataFrame（包含标签和光谱数据）
+            if wavenumbers is not None:
+                # 波数作为列名
+                columns = ['label'] + [f'wave_{wn:.1f}' for wn in wavenumbers]
+            else:
+                # 无波数时用特征索引
+                columns = ['label'] + [f'feature_{i}' for i in range(X_train_aug.shape[1])]
+
+            # 组合标签和特征
+            aug_data = np.column_stack([y_train_aug, X_train_aug])
+            aug_df = pd.DataFrame(aug_data, columns=columns)
+            aug_df.to_excel(export_file, index=False)
+            print(f"【数据导出】增强后的训练集已保存至：{export_file}")
+
+        return X_train_aug, y_train_aug
+
+
+# -------------------------- 核心配置 --------------------------
+# 危废类型映射字典
+hazardous_waste_types = {
+    "2,4-二硝基苯酚": ["HW49"],
+    "2-丁酮": ["HW06"],
+    "2-丙酮": ["HW06"],
+    "丙酮": ["HW06"],
+    "乙酸乙酯": ["HW06"],
+    "乙酸氢氧化铬": ["HW21"],
+    "二铬酸钾": ["HW21"],  # 重铬酸钾别名
+    "亚硝酸钠": ["HW49"],
+    "四氯化碳": ["HW06"],
+    "异乙酸丁酯": ["HW06"],
+    "异氰酸乙烯酯": ["HW49"],
+    "异氰酸乙酰酯": ["HW49"],
+    "氟化铬": ["HW21"],
+    "氢氧化钙": ["HW35"],
+    "氢氧化铁": ["HW17"],
+    "氧化铅": ["HW31"],
+    "氧化铜": ["HW17"],
+    "氧化锌": ["HW17"],
+    "氧化镍": ["HW17"],
+    "氯化汞": ["HW29"],
+    "环氧树脂": ["HW12"],
+    "环氧树脂2000氧杂铁": ["HW12"],
+    "环氧树脂催化剂": ["HW12"],
+    "甲酚": ["HW39"],
+    "甲酸氢氧化镉": ["HW17"],
+    "甲醇": ["HW06"],
+    "硫化汞": ["HW29"],
+    "硫化铜": ["HW17"],
+    "硫化锌": ["HW17"],
+    "硫化镉": ["HW26"],
+    "硫化镍": ["HW17"],
+    "碳酸钙": ["HW18"],
+    "碳酸钡": ["HW47"],
+    "磷酸锌": ["HW17"],
+    "稀酸钡": ["HW47"],
+    "聚酯树脂": ["HW12"],
+    "醇酸树脂": ["HW12"],
+    "铝酸钠": ["HW35"],
+    "铬酸钠": ["HW21"],
+    "铬酸钾": ["HW21"],
+    "铬酸镍": ["HW21"],
+    "锡酸钙": ["HW49"],
+    "氟化钙": ["HW18"],
+    "二氧化锰": ["HW18"],
+}
+
+# 待检测样本配置
+UNDETECTED_LABEL = "待检测"  # 待检测类别的标签名
+CONFIDENCE_THRESHOLD = 0.6  # 置信度阈值（可调整，建议0.6~0.7）
+
+# 模型鲁棒性测试配置
+ROBUSTNESS_TEST_CONFIG = {
+    "noise_levels": [0.001, 0.005, 0.01, 0.02, 0.05],  # 高斯噪声方差
+    "feature_mask_ratios": [0.0, 0.1, 0.2, 0.3, 0.4],  # 特征掩盖比例
+    "intensity_scales": [0.5, 0.8, 1.0, 1.2, 1.5],  # 强度缩放比例
+    "baseline_drift_levels": [0.0, 0.1, 0.2, 0.3],  # 基线漂移强度
+    "test_samples_ratio": 0.2  # 用于鲁棒性测试的样本比例
+}
+
+
+# -------------------------- 数据处理与模型训练模块 --------------------------
+# 数据加载与预处理
+def load_and_preprocess_data(file_path):
+    try:
+        if not os.path.exists(file_path):
+            raise FileNotFoundError(f"文件不存在: {file_path}")
+
+        df = pd.read_excel(file_path)
+        print(f"成功读取数据，共 {df.shape[0]} 个样本，{df.shape[1] - 1} 个特征")
+
+        sample_names = df.iloc[:, 0].values
+        labels = []
+        hazardous_wastes = list(hazardous_waste_types.keys())
+
+        # 提取波数（特征列名）
+        wavenumbers = df.columns[1:].values.astype(float)
+
+        for name in sample_names:
+            # 清理样本名称（去除数字和特殊符号）
+            substance = re.sub(r'\d+|[().,/\-_【】]', '', str(name)).strip()
+            matched = False
+            for hw in hazardous_wastes:
+                if hw in substance:
+                    primary_category = hazardous_waste_types[hw][0]
+                    labels.append(primary_category)
+                    matched = True
+                    break
+            if not matched:
+                labels.append("非危险废物")
+
+        features = df.iloc[:, 1:].values
+
+        print("\n标签分布:")
+        label_counts = defaultdict(int)
+        for label in labels:
+            label_counts[label] += 1
+        total = len(labels)
+        for label, count in label_counts.items():
+            print(f"{label}: {count}个样本 ({count / total:.2%})")
+
+        return features, np.array(labels), sample_names, wavenumbers
+
+    except Exception as e:
+        print(f"数据加载错误: {str(e)}")
+        return None, None, None, None
+
+
+# 数据集划分
+def split_dataset(features, labels, test_size=0.2, val_size=0.25):
+    indices = np.arange(len(features))
+    unique_labels = np.unique(labels)
+
+    if any(np.sum(labels == label) < 5 for label in unique_labels):
+        print("\n警告: 某些类别的样本数量较少（<5），可能影响分层抽样效果")
+
+    # 先划分训练+验证集 与 测试集
+    X_temp, X_test, y_temp, y_test, idx_temp, idx_test = train_test_split(
+        features, labels, indices,
+        test_size=test_size, random_state=42, stratify=labels
+    )
+
+    # 再从训练+验证集中划分训练集和验证集
+    X_train, X_val, y_train, y_val, idx_train, idx_val = train_test_split(
+        X_temp, y_temp, idx_temp,
+        test_size=val_size, random_state=42, stratify=y_temp
+    )
+
+    print(f"\n数据集划分:")
+    print(f"训练集: {X_train.shape[0]}个样本")
+    print(f"验证集: {X_val.shape[0]}个样本")
+    print(f"测试集: {X_test.shape[0]}个样本")
+
+    print("\n训练集标签分布:")
+    for label, count in zip(*np.unique(y_train, return_counts=True)):
+        print(f"  {label}: {count}个")
+    print("验证集标签分布:")
+    for label, count in zip(*np.unique(y_val, return_counts=True)):
+        print(f"  {label}: {count}个")
+    print("测试集标签分布:")
+    for label, count in zip(*np.unique(y_test, return_counts=True)):
+        print(f"  {label}: {count}个")
+
+    return (X_train, X_val, X_test,
+            y_train, y_val, y_test,
+            idx_train, idx_val, idx_test)
+
+
+# 特征预处理
+def preprocess_features(X_train, X_val, X_test, n_components_pca=None):
+    scaler = StandardScaler()
+    X_train_scaled = scaler.fit_transform(X_train)
+    X_val_scaled = scaler.transform(X_val)
+    X_test_scaled = scaler.transform(X_test)
+
+    pca = None
+    if n_components_pca and n_components_pca < X_train.shape[1]:
+        pca = PCA(n_components=n_components_pca, random_state=42)
+        X_train_scaled = pca.fit_transform(X_train_scaled)
+        X_val_scaled = pca.transform(X_val_scaled)
+        X_test_scaled = pca.transform(X_test_scaled)
+        print(f"PCA降维: 保留 {n_components_pca} 个主成分，解释方差 {np.sum(pca.explained_variance_ratio_):.4f}")
+
+    return X_train_scaled, X_val_scaled, X_test_scaled, scaler, pca
+
+
+# 模型训练与优化（移除验证集混淆矩阵相关内容）
+def train_and_optimize_model(X_train, y_train, X_val, y_val, n_classes):
+    models = {
+        'SVM': {
+            'model': SVC(random_state=42, probability=True),
+            'params': {
+                'C': [0.1, 1, 10, 100],
+                'gamma': ['scale', 'auto', 0.01],
+                'kernel': ['rbf']
+            }
+        },
+        '随机森林': {
+            'model': RandomForestClassifier(random_state=42),
+            'params': {
+                'n_estimators': [100, 200, 300],
+                'max_depth': [None, 10, 20],
+                'min_samples_split': [2, 5]
+            }
+        },
+        '朴素贝叶斯': {
+            'model': GaussianNB(),
+            'params': {
+                'var_smoothing': [1e-9, 1e-8, 1e-7]
+            }
+        },
+        'LDA': {
+            'model': LDA(solver='lsqr'),
+            'params': {
+                'n_components': [min(n_classes - 1, 10), min(n_classes - 1, 5)] if n_classes > 1 else [1],
+                'shrinkage': [None, 'auto'],
+                'tol': [1e-4, 1e-3]
+            }
+        }
+    }
+
+    best_models = {}
+    for name, info in models.items():
+        print(f"\n优化{name}模型...")
+        if name == 'LDA' and X_train.shape[1] > X_train.shape[0]:
+            print(f"LDA预处理：特征数({X_train.shape[1]})>样本数({X_train.shape[0]})，先PCA降维至样本数-1")
+            temp_pca = PCA(n_components=X_train.shape[0] - 1, random_state=42)
+            X_train_temp = temp_pca.fit_transform(X_train)
+            X_val_temp = temp_pca.transform(X_val)
+        else:
+            X_train_temp = X_train
+            X_val_temp = X_val
+
+        grid = GridSearchCV(
+            info['model'],
+            info['params'],
+            cv=3,
+            scoring='f1_weighted',
+            n_jobs=-1,
+            verbose=1,
+            error_score='raise'
+        )
+        grid.fit(X_train_temp, y_train)
+
+        val_pred = grid.predict(X_val_temp)
+        val_acc = accuracy_score(y_val, val_pred)
+        val_f1 = classification_report(y_val, val_pred, output_dict=True)['weighted avg']['f1-score']
+
+        best_models[name] = {
+            'model': grid.best_estimator_,
+            'accuracy': val_acc,
+            'f1_weighted': val_f1,
+            'params': grid.best_params_,
+            'val_pred': val_pred,
+            'temp_pca': temp_pca if name == 'LDA' and X_train.shape[1] > X_train.shape[0] else None
+        }
+
+        print(f"{name}最佳参数: {grid.best_params_}")
+        print(f"{name}验证集性能: 准确率={val_acc:.4f}, 加权F1={val_f1:.4f}")
+        print(f"{name}验证集分类报告:")
+        print(classification_report(y_val, val_pred))
+
+    best_name = max(best_models, key=lambda k: best_models[k]['f1_weighted'])
+    print(f"\n最佳模型: {best_name}（验证集加权F1: {best_models[best_name]['f1_weighted']:.4f}）")
+    return best_models[best_name]['model'], best_name, best_models, best_models[best_name]['temp_pca']
+
+
+# 单模型评估（保留测试集混淆矩阵）
+def evaluate_model(model, X_test, y_test, model_name, sample_names=None, temp_pca=None):
+    if temp_pca is not None:
+        X_test_scaled = temp_pca.transform(X_test)
+    else:
+        X_test_scaled = X_test
+
+    y_pred = model.predict(X_test_scaled)
+    accuracy = accuracy_score(y_test, y_pred)
+    report = classification_report(y_test, y_pred, output_dict=True)
+    cm = confusion_matrix(y_test, y_pred)
+    unique_labels = np.unique(np.concatenate([y_test, y_pred]))
+
+    print(f"\n{model_name}测试集评估:")
+    print(f"准确率: {accuracy:.4f}")
+    print(f"加权F1: {report['weighted avg']['f1-score']:.4f}")
+    print("\n分类报告:")
+    print(classification_report(y_test, y_pred))
+    print("混淆矩阵:")
+    print(pd.DataFrame(cm, index=unique_labels, columns=unique_labels))
+
+    if sample_names is not None:
+        misclassified = np.where(y_pred != y_test)[0]
+        if len(misclassified) > 0:
+            print("\n错误分类的样本:")
+            for idx in misclassified:
+                print(f"样本: {sample_names[idx]}, 实际类别: {y_test[idx]}, 预测类别: {y_pred[idx]}")
+
+    return {
+        'accuracy': accuracy,
+        'f1_weighted': report['weighted avg']['f1-score'],
+        'report': report,
+        'confusion_matrix': cm,
+        'unique_labels': unique_labels,
+        'predictions': y_pred
+    }
+
+
+# 所有模型测试集评估函数（输出每个模型的测试集混淆矩阵）
+def evaluate_all_models(all_models, X_test_scaled, y_test, sample_names=None):
+    """评估所有模型的测试集性能，输出每个模型的混淆矩阵"""
+    all_test_metrics = {}
+    print("\n===== 所有模型测试集评估（含混淆矩阵） =====")
+    for name, info in all_models.items():
+        print(f"\n----- {name} 测试集评估 -----")
+        # 处理LDA的temp_pca
+        if info['temp_pca'] is not None:
+            X_test_temp = info['temp_pca'].transform(X_test_scaled)
+        else:
+            X_test_temp = X_test_scaled
+        # 预测
+        y_pred = info['model'].predict(X_test_temp)
+        # 计算指标
+        acc = accuracy_score(y_test, y_pred)
+        f1 = classification_report(y_test, y_pred, output_dict=True)['weighted avg']['f1-score']
+        cm = confusion_matrix(y_test, y_pred)
+        unique_labels = np.unique(np.concatenate([y_test, y_pred]))
+        # 保存结果
+        all_test_metrics[name] = {
+            'accuracy': acc,
+            'f1_weighted': f1,
+            'confusion_matrix': cm,
+            'unique_labels': unique_labels,
+            'predictions': y_pred
+        }
+        # 输出信息
+        print(f"准确率: {acc:.4f}")
+        print(f"加权F1: {f1:.4f}")
+        print("\n分类报告:")
+        print(classification_report(y_test, y_pred))
+        print("混淆矩阵:")
+        print(pd.DataFrame(cm, index=unique_labels, columns=unique_labels))
+        # 输出错误分类样本
+        if sample_names is not None:
+            misclassified = np.where(y_pred != y_test)[0]
+            if len(misclassified) > 0:
+                print("\n错误分类的样本:")
+                for idx in misclassified:
+                    print(f"样本: {sample_names[idx]}, 实际类别: {y_test[idx]}, 预测类别: {y_pred[idx]}")
+    return all_test_metrics
+
+
+# K折交叉验证
+def k_fold_cross_validation(features, labels, n_splits=5, n_components_pca=None):
+    kf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
+    n_classes = len(np.unique(labels))
+    metrics = {
+        'SVM': {'accuracy': [], 'f1': []},
+        '随机森林': {'accuracy': [], 'f1': []},
+        '朴素贝叶斯': {'accuracy': [], 'f1': []},
+        'LDA': {'accuracy': [], 'f1': []}
+    }
+
+    print(f"\n开始{n_splits}折交叉验证...")
+    for fold, (train_idx, test_idx) in enumerate(kf.split(features, labels), 1):
+        print(f"\n===== 第{fold}折 =====")
+        X_train, X_test = features[train_idx], features[test_idx]
+        y_train, y_test = labels[train_idx], labels[test_idx]
+
+        # 对每折的训练集进行增强（保持交叉验证公平性）
+        augmenter = SpectralDataAugmenter()
+        X_train_aug, y_train_aug = augmenter.augment_train_set(
+            X_train, y_train,
+            augmentation_factor=2,
+            minority_threshold=5,
+            export_path=None  # 交叉验证过程不导出增强数据
+        )
+
+        # 特征标准化
+        scaler = StandardScaler()
+        X_train_scaled = scaler.fit_transform(X_train_aug)
+        X_test_scaled = scaler.transform(X_test)
+
+        # 可选PCA降维
+        X_train_pca = X_train_scaled
+        X_test_pca = X_test_scaled
+        if n_components_pca and n_components_pca < X_train_scaled.shape[1]:
+            pca = PCA(n_components=n_components_pca, random_state=42)
+            X_train_pca = pca.fit_transform(X_train_scaled)
+            X_test_pca = pca.transform(X_test_scaled)
+
+        # LDA特殊处理
+        X_train_lda = X_train_scaled
+        X_test_lda = X_test_scaled
+        temp_pca_lda = None
+        if X_train_scaled.shape[1] > X_train_scaled.shape[0]:
+            temp_pca_lda = PCA(n_components=X_train_scaled.shape[0] - 1, random_state=42)
+            X_train_lda = temp_pca_lda.fit_transform(X_train_scaled)
+            X_test_lda = temp_pca_lda.transform(X_test_scaled)
+
+        # 训练各类模型
+        svm = SVC(C=10, gamma='scale', kernel='rbf', probability=True, random_state=42)
+        svm.fit(X_train_pca, y_train_aug)
+        svm_pred = svm.predict(X_test_pca)
+
+        rf = RandomForestClassifier(n_estimators=200, max_depth=10, min_samples_split=2, random_state=42)
+        rf.fit(X_train_pca, y_train_aug)
+        rf_pred = rf.predict(X_test_pca)
+
+        nb = GaussianNB(var_smoothing=1e-07)
+        nb.fit(X_train_pca, y_train_aug)
+        nb_pred = nb.predict(X_test_pca)
+
+        lda = LDA(
+            solver='lsqr',
+            n_components=min(n_classes - 1, 10) if n_classes > 1 else 1,
+            shrinkage='auto',
+            tol=1e-4
+        )
+        lda.fit(X_train_lda, y_train_aug)
+        lda_pred = lda.predict(X_test_lda)
+
+        # 计算指标
+        def calc_metrics(y_true, y_pred):
+            acc = accuracy_score(y_true, y_pred)
+            f1 = classification_report(y_true, y_pred, output_dict=True)['weighted avg']['f1-score']
+            return acc, f1
+
+        svm_acc, svm_f1 = calc_metrics(y_test, svm_pred)
+        rf_acc, rf_f1 = calc_metrics(y_test, rf_pred)
+        nb_acc, nb_f1 = calc_metrics(y_test, nb_pred)
+        lda_acc, lda_f1 = calc_metrics(y_test, lda_pred)
+
+        # 存储结果
+        metrics['SVM']['accuracy'].append(svm_acc)
+        metrics['SVM']['f1'].append(svm_f1)
+        metrics['随机森林']['accuracy'].append(rf_acc)
+        metrics['随机森林']['f1'].append(rf_f1)
+        metrics['朴素贝叶斯']['accuracy'].append(nb_acc)
+        metrics['朴素贝叶斯']['f1'].append(nb_f1)
+        metrics['LDA']['accuracy'].append(lda_acc)
+        metrics['LDA']['f1'].append(lda_f1)
+
+        # 打印单折结果
+        print(f"SVM: 准确率={svm_acc:.4f}, F1={svm_f1:.4f}")
+        print(f"随机森林: 准确率={rf_acc:.4f}, F1={rf_f1:.4f}")
+        print(f"朴素贝叶斯: 准确率={nb_acc:.4f}, F1={nb_f1:.4f}")
+        print(f"LDA: 准确率={lda_acc:.4f}, F1={lda_f1:.4f}")
+
+    # 输出交叉验证结果
+    print("\n===== 交叉验证结果汇总 =====")
+    for model in metrics:
+        avg_acc = np.mean(metrics[model]['accuracy'])
+        std_acc = np.std(metrics[model]['accuracy'])
+        avg_f1 = np.mean(metrics[model]['f1'])
+        std_f1 = np.std(metrics[model]['f1'])
+        print(f"{model}:")
+        print(f"  平均准确率: {avg_acc:.4f} ± {std_acc:.4f}")
+        print(f"  平均加权F1: {avg_f1:.4f} ± {std_f1:.4f}")
+
+    return metrics
+
+
+# -------------------------- 模型鲁棒性评估模块 --------------------------
+def add_noise_to_data(X, noise_variance):
+    """给数据添加高斯噪声"""
+    noise = np.random.normal(0, np.sqrt(noise_variance), X.shape)
+    return X + noise
+
+
+def mask_features(X, mask_ratio):
+    """随机掩盖部分特征（置零）"""
+    if mask_ratio <= 0:
+        return X
+    mask = np.random.binomial(1, 1 - mask_ratio, X.shape)
+    return X * mask
+
+
+def scale_intensity(X, scale_factor):
+    """缩放数据强度"""
+    return X * scale_factor
+
+
+def add_baseline_drift(X, drift_strength):
+    """添加基线漂移"""
+    X_drifted = []
+    for sample in X:
+        x = np.linspace(0, 1, len(sample))
+        baseline = drift_strength * np.sin(2 * np.pi * 2 * x + np.random.uniform(0, 2 * np.pi))
+        X_drifted.append(sample + baseline)
+    return np.array(X_drifted)
+
+
+def test_noise_robustness(model, X_test, y_test, scaler, pca=None, temp_pca=None, noise_levels=None):
+    """测试模型对高斯噪声的鲁棒性"""
+    if noise_levels is None:
+        noise_levels = ROBUSTNESS_TEST_CONFIG["noise_levels"]
+
+    results = []
+    print("\n===== 噪声鲁棒性测试 =====")
+
+    for noise_var in noise_levels:
+        # 添加噪声
+        X_noisy = add_noise_to_data(X_test, noise_var)
+
+        # 预处理
+        X_noisy_scaled = scaler.transform(X_noisy)
+        if pca is not None:
+            X_noisy_scaled = pca.transform(X_noisy_scaled)
+        if temp_pca is not None:
+            X_noisy_scaled = temp_pca.transform(X_noisy_scaled)
+
+        # 预测并评估
+        y_pred = model.predict(X_noisy_scaled)
+        acc = accuracy_score(y_test, y_pred)
+        f1 = classification_report(y_test, y_pred, output_dict=True)['weighted avg']['f1-score']
+
+        results.append({
+            'noise_variance': noise_var,
+            'accuracy': acc,
+            'f1_score': f1,
+            'accuracy_drop': 1 - acc / results[0]['accuracy'] if results else 0
+        })
+
+        print(f"噪声方差={noise_var}: 准确率={acc:.4f}, F1={f1:.4f}, 准确率下降={results[-1]['accuracy_drop']:.2%}")
+
+    return results
+
+
+def test_feature_masking_robustness(model, X_test, y_test, scaler, pca=None, temp_pca=None, mask_ratios=None):
+    """测试模型对特征缺失的鲁棒性"""
+    if mask_ratios is None:
+        mask_ratios = ROBUSTNESS_TEST_CONFIG["feature_mask_ratios"]
+
+    results = []
+    print("\n===== 特征掩盖鲁棒性测试 =====")
+
+    for mask_ratio in mask_ratios:
+        # 掩盖特征
+        X_masked = mask_features(X_test, mask_ratio)
+
+        # 预处理
+        X_masked_scaled = scaler.transform(X_masked)
+        if pca is not None:
+            X_masked_scaled = pca.transform(X_masked_scaled)
+        if temp_pca is not None:
+            X_masked_scaled = temp_pca.transform(X_masked_scaled)
+
+        # 预测并评估
+        y_pred = model.predict(X_masked_scaled)
+        acc = accuracy_score(y_test, y_pred)
+        f1 = classification_report(y_test, y_pred, output_dict=True)['weighted avg']['f1-score']
+
+        results.append({
+            'mask_ratio': mask_ratio,
+            'accuracy': acc,
+            'f1_score': f1,
+            'accuracy_drop': 1 - acc / results[0]['accuracy'] if results else 0
+        })
+
+        print(
+            f"特征掩盖比例={mask_ratio}: 准确率={acc:.4f}, F1={f1:.4f}, 准确率下降={results[-1]['accuracy_drop']:.2%}")
+
+    return results
+
+
+def test_intensity_scaling_robustness(model, X_test, y_test, scaler, pca=None, temp_pca=None, intensity_scales=None):
+    """测试模型对强度缩放的鲁棒性"""
+    if intensity_scales is None:
+        intensity_scales = ROBUSTNESS_TEST_CONFIG["intensity_scales"]
+
+    results = []
+    print("\n===== 强度缩放鲁棒性测试 =====")
+
+    for scale in intensity_scales:
+        # 缩放强度
+        X_scaled = scale_intensity(X_test, scale)
+
+        # 预处理
+        X_scaled_norm = scaler.transform(X_scaled)
+        if pca is not None:
+            X_scaled_norm = pca.transform(X_scaled_norm)
+        if temp_pca is not None:
+            X_scaled_norm = temp_pca.transform(X_scaled_norm)
+
+        # 预测并评估
+        y_pred = model.predict(X_scaled_norm)
+        acc = accuracy_score(y_test, y_pred)
+        f1 = classification_report(y_test, y_pred, output_dict=True)['weighted avg']['f1-score']
+
+        results.append({
+            'intensity_scale': scale,
+            'accuracy': acc,
+            'f1_score': f1,
+            'accuracy_drop': 1 - acc / results[1]['accuracy'] if len(results) > 1 else 0  # 对比scale=1.0
+        })
+
+        print(f"强度缩放比例={scale}: 准确率={acc:.4f}, F1={f1:.4f}, 准确率变化={results[-1]['accuracy_drop']:.2%}")
+
+    return results
+
+
+def test_baseline_drift_robustness(model, X_test, y_test, scaler, pca=None, temp_pca=None, drift_levels=None):
+    """测试模型对基线漂移的鲁棒性"""
+    if drift_levels is None:
+        drift_levels = ROBUSTNESS_TEST_CONFIG["baseline_drift_levels"]
+
+    results = []
+    print("\n===== 基线漂移鲁棒性测试 =====")
+
+    for drift_strength in drift_levels:
+        # 添加基线漂移
+        X_drifted = add_baseline_drift(X_test, drift_strength)
+
+        # 预处理
+        X_drifted_scaled = scaler.transform(X_drifted)
+        if pca is not None:
+            X_drifted_scaled = pca.transform(X_drifted_scaled)
+        if temp_pca is not None:
+            X_drifted_scaled = temp_pca.transform(X_drifted_scaled)
+
+        # 预测并评估
+        y_pred = model.predict(X_drifted_scaled)
+        acc = accuracy_score(y_test, y_pred)
+        f1 = classification_report(y_test, y_pred, output_dict=True)['weighted avg']['f1-score']
+
+        results.append({
+            'drift_strength': drift_strength,
+            'accuracy': acc,
+            'f1_score': f1,
+            'accuracy_drop': 1 - acc / results[0]['accuracy'] if results else 0
+        })
+
+        print(
+            f"基线漂移强度={drift_strength}: 准确率={acc:.4f}, F1={f1:.4f}, 准确率下降={results[-1]['accuracy_drop']:.2%}")
+
+    return results
+
+
+def evaluate_model_robustness(model, X_test, y_test, scaler, pca=None, temp_pca=None):
+    """综合评估模型鲁棒性"""
+    print("\n" + "=" * 80)
+    print("                    模型鲁棒性综合评估")
+    print("=" * 80)
+
+    # 选择测试样本（避免样本过多导致测试时间过长）
+    n_test_samples = int(len(X_test) * ROBUSTNESS_TEST_CONFIG["test_samples_ratio"])
+    test_indices = np.random.choice(len(X_test), n_test_samples, replace=False)
+    X_test_subset = X_test[test_indices]
+    y_test_subset = y_test[test_indices]
+
+    # 各项鲁棒性测试
+    noise_results = test_noise_robustness(model, X_test_subset, y_test_subset, scaler, pca, temp_pca)
+    mask_results = test_feature_masking_robustness(model, X_test_subset, y_test_subset, scaler, pca, temp_pca)
+    scale_results = test_intensity_scaling_robustness(model, X_test_subset, y_test_subset, scaler, pca, temp_pca)
+    drift_results = test_baseline_drift_robustness(model, X_test_subset, y_test_subset, scaler, pca, temp_pca)
+
+    # 汇总鲁棒性指标
+    robustness_summary = {
+        "noise_robustness": noise_results,
+        "feature_masking_robustness": mask_results,
+        "intensity_scaling_robustness": scale_results,
+        "baseline_drift_robustness": drift_results,
+        "overall_robustness_score": calculate_overall_robustness_score(
+            noise_results, mask_results, scale_results, drift_results
+        )
+    }
+
+    # 打印鲁棒性总结
+    print("\n===== 鲁棒性评估总结 =====")
+    print(f"总体鲁棒性评分: {robustness_summary['overall_robustness_score']:.4f} (满分1.0)")
+    print(f"噪声鲁棒性: {np.mean([1 - r['accuracy_drop'] for r in noise_results[1:]]):.4f}")
+    print(f"特征缺失鲁棒性: {np.mean([1 - r['accuracy_drop'] for r in mask_results[1:]]):.4f}")
+    print(
+        f"强度缩放鲁棒性: {np.mean([1 - abs(r['accuracy_drop']) for r in scale_results if r['intensity_scale'] != 1.0]):.4f}")
+    print(f"基线漂移鲁棒性: {np.mean([1 - r['accuracy_drop'] for r in drift_results[1:]]):.4f}")
+
+    return robustness_summary
+
+
+def calculate_overall_robustness_score(noise_results, mask_results, scale_results, drift_results):
+    """计算总体鲁棒性评分（越高越好）"""
+    # 噪声鲁棒性得分（排除无噪声情况）
+    noise_score = np.mean([1 - r['accuracy_drop'] for r in noise_results[1:]])
+
+    # 特征缺失鲁棒性得分
+    mask_score = np.mean([1 - r['accuracy_drop'] for r in mask_results[1:]])
+
+    # 强度缩放鲁棒性得分（排除正常缩放）
+    scale_score = np.mean([1 - abs(r['accuracy_drop']) for r in scale_results if r['intensity_scale'] != 1.0])
+
+    # 基线漂移鲁棒性得分
+    drift_score = np.mean([1 - r['accuracy_drop'] for r in drift_results[1:]])
+
+    # 加权平均（权重根据实际应用场景调整）
+    weights = [0.3, 0.25, 0.25, 0.2]
+    overall_score = np.average([noise_score, mask_score, scale_score, drift_score], weights=weights)
+
+    return np.clip(overall_score, 0, 1)
+
+
+# -------------------------- 预测模块 --------------------------
+def predict_waste_type(model, scaler, sample_data, pca=None, temp_pca_lda=None):
+    """预测危废类型（含待检测判断）"""
+    # 1. 标准化（使用训练好的scaler）
+    sample_scaled = scaler.transform(sample_data.reshape(1, -1))
+
+    # 2. 应用PCA降维（如果训练时使用了PCA）
+    if pca is not None:
+        sample_processed = pca.transform(sample_scaled)
+    else:
+        sample_processed = sample_scaled
+
+    # 3. LDA模型特殊处理（如果有临时PCA降维）
+    if model.__class__.__name__ == 'LinearDiscriminantAnalysis' and temp_pca_lda is not None:
+        sample_processed = temp_pca_lda.transform(sample_processed)
+
+    # 4. 执行预测并计算置信概率
+    prediction = model.predict(sample_processed)[0]  # 初始预测类别
+    max_confidence = 0.0  # 最大置信概率
+    probabilities = None
+
+    if hasattr(model, 'predict_proba'):
+        probabilities = model.predict_proba(sample_processed)[0]  # 所有类别的概率
+        max_confidence = np.max(probabilities)  # 取最大概率（置信度）
+        classes = model.classes_
+        print("\n预测概率:")
+        for cls, prob in zip(classes, probabilities):
+            print(f"{cls}: {prob:.4f}")
+        print(f"最大置信概率: {max_confidence:.4f}（阈值：{CONFIDENCE_THRESHOLD}）")
+    else:
+        print("\n提示: 该模型不支持概率输出，无法判断是否待检测")
+        return prediction, probabilities, max_confidence  # 无概率时返回原始预测
+
+    # 5. 判断是否为待检测样本
+    if max_confidence < CONFIDENCE_THRESHOLD:
+        print(f"⚠️  最大置信概率({max_confidence:.4f})低于阈值({CONFIDENCE_THRESHOLD})，归类为【{UNDETECTED_LABEL}】")
+        prediction = UNDETECTED_LABEL  # 覆盖原始预测为“待检测”
+
+    return prediction, probabilities, max_confidence
+
+
+def batch_prediction(model, scaler, X_test, y_test, pca=None, temp_pca_lda=None, sample_indices=None):
+    """批量预测并分析结果"""
+    if sample_indices is None:
+        sample_indices = range(min(10, len(X_test)))  # 默认评估前10个样本
+
+    print("\n===== 批量预测结果 =====")
+    predictions_summary = []
+
+    for sample_idx in sample_indices:
+        if sample_idx >= len(X_test):
+            print(f"样本索引 {sample_idx} 超出范围，跳过")
+            continue
+
+        print(f"\n----- 测试样本{sample_idx + 1} -----")
+        # 预测危废类别
+        prediction, probs, max_confidence = predict_waste_type(
+            model, scaler, X_test[sample_idx], pca, temp_pca_lda
+        )
+
+        actual_label = y_test[sample_idx]
+        is_correct = prediction == actual_label and prediction != UNDETECTED_LABEL
+
+        print(f"实际类别: {actual_label}")
+        print(f"预测类别: {prediction}")
+        print(f"预测结果: {'正确' if is_correct else '错误/待检测'}")
+
+        predictions_summary.append({
+            "sample_index": sample_idx,
+            "actual_label": actual_label,
+            "predicted_label": prediction,
+            "max_confidence": round(max_confidence, 4) if max_confidence > 0 else None,
+            "is_correct": is_correct
+        })
+
+    # 统计预测结果
+    total_samples = len(predictions_summary)
+    correct_predictions = sum(1 for p in predictions_summary if p["is_correct"])
+    undetected_samples = sum(1 for p in predictions_summary if p["predicted_label"] == UNDETECTED_LABEL)
+
+    print(f"\n预测统计:")
+    print(f"总测试样本数: {total_samples}")
+    print(f"正确预测数: {correct_predictions}")
+    print(f"待检测样本数: {undetected_samples}")
+    print(f"准确率: {correct_predictions / total_samples:.4f} (排除待检测样本)")
+
+    return predictions_summary
+
+
+# -------------------------- 结果导出模块 --------------------------
+def export_results(metrics, robustness_results, predictions_summary, export_path="./results"):
+    """导出模型评估结果和鲁棒性报告"""
+    # 创建导出目录（含时间戳，避免覆盖）
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    export_dir = os.path.join(export_path, f"results_{timestamp}")
+    os.makedirs(export_dir, exist_ok=True)
+    print(f"\n===== 导出结果至 {export_dir} =====")
+
+    # 1. 导出预测结果
+    if predictions_summary:
+        pred_df = pd.DataFrame(predictions_summary)
+        pred_excel_path = os.path.join(export_dir, "批量预测结果.xlsx")
+        pred_df.to_excel(pred_excel_path, index=False)
+        print(f"1. 批量预测结果已导出至: {pred_excel_path}")
+
+    # 2. 导出模型评估指标
+    metrics_export = {
+        "最佳模型": metrics["best_model_name"],
+        "置信度阈值（待检测判断）": CONFIDENCE_THRESHOLD,
+        "测试集性能": {
+            "准确率": round(metrics["test"]["accuracy"], 4),
+            "加权F1分数": round(metrics["test"]["f1_weighted"], 4)
+        },
+        "交叉验证性能": {}
+    }
+
+    for model, stats in metrics["cv"].items():
+        metrics_export["交叉验证性能"][model] = {
+            "平均准确率": round(np.mean(stats["accuracy"]), 4),
+            "准确率标准差": round(np.std(stats["accuracy"]), 4),
+            "平均加权F1": round(np.mean(stats["f1"]), 4),
+            "F1标准差": round(np.std(stats["f1"]), 4)
+        }
+
+    metrics_json_path = os.path.join(export_dir, "模型评估指标.json")
+    with open(metrics_json_path, "w", encoding="utf-8") as f:
+        json.dump(metrics_export, f, ensure_ascii=False, indent=2)
+    print(f"2. 模型评估指标已导出至: {metrics_json_path}")
+
+    # 3. 导出混淆矩阵
+    cm = metrics["test"]["confusion_matrix"]
+    labels = metrics["test"]["unique_labels"]
+    if UNDETECTED_LABEL not in labels:
+        labels = np.append(labels, UNDETECTED_LABEL)
+        cm = np.pad(cm, ((0, 1), (0, 1)), mode='constant', constant_values=0)
+
+    cm_df = pd.DataFrame(cm, index=labels, columns=labels)
+    cm_excel_path = os.path.join(export_dir, "测试集混淆矩阵.xlsx")
+    cm_df.to_excel(cm_excel_path)
+    print(f"3. 混淆矩阵已导出至: {cm_excel_path}")
+
+    # 4. 导出鲁棒性测试结果
+    if robustness_results:
+        # 噪声鲁棒性结果
+        noise_df = pd.DataFrame(robustness_results["noise_robustness"])
+        noise_path = os.path.join(export_dir, "噪声鲁棒性测试结果.xlsx")
+        noise_df.to_excel(noise_path, index=False)
+
+        # 特征掩盖鲁棒性结果
+        mask_df = pd.DataFrame(robustness_results["feature_masking_robustness"])
+        mask_path = os.path.join(export_dir, "特征掩盖鲁棒性测试结果.xlsx")
+        mask_df.to_excel(mask_path, index=False)
+
+        # 强度缩放鲁棒性结果
+        scale_df = pd.DataFrame(robustness_results["intensity_scaling_robustness"])
+        scale_path = os.path.join(export_dir, "强度缩放鲁棒性测试结果.xlsx")
+        scale_df.to_excel(scale_path, index=False)
+
+        # 基线漂移鲁棒性结果
+        drift_df = pd.DataFrame(robustness_results["baseline_drift_robustness"])
+        drift_path = os.path.join(export_dir, "基线漂移鲁棒性测试结果.xlsx")
+        drift_df.to_excel(drift_path, index=False)
+
+        # 鲁棒性总结
+        robustness_summary = {
+            "总体鲁棒性评分": robustness_results["overall_robustness_score"],
+            "噪声鲁棒性平均得分": np.mean([1 - r['accuracy_drop'] for r in robustness_results["noise_robustness"][1:]]),
+            "特征缺失鲁棒性平均得分": np.mean(
+                [1 - r['accuracy_drop'] for r in robustness_results["feature_masking_robustness"][1:]]),
+            "强度缩放鲁棒性平均得分": np.mean(
+                [1 - abs(r['accuracy_drop']) for r in robustness_results["intensity_scaling_robustness"] if
+                 r['intensity_scale'] != 1.0]),
+            "基线漂移鲁棒性平均得分": np.mean(
+                [1 - r['accuracy_drop'] for r in robustness_results["baseline_drift_robustness"][1:]]),
+        }
+
+        robustness_summary_path = os.path.join(export_dir, "鲁棒性评估总结.json")
+        with open(robustness_summary_path, "w", encoding="utf-8") as f:
+            json.dump(robustness_summary, f, ensure_ascii=False, indent=2)
+
+        print(f"4. 鲁棒性测试结果已导出至: {export_dir}")
+
+    return export_dir
+
+
+# -------------------------- 主函数 --------------------------
+def main(file_path, n_components_pca=None, n_folds=5, save_model_path="./models",
+         evaluate_samples=None, export_results_flag=True, export_path="./results",
+         augmentation_factor=2, minority_threshold=5, export_augmented_data=True):
+    """
+    主函数：危废分类与模型鲁棒性评估完整流程
+    """
+    if not os.path.exists(save_model_path):
+        os.makedirs(save_model_path)
+
+    # 1. 加载原始数据（未增强）
+    print("===== 1. 加载和预处理数据 =====")
+    features, labels, sample_names, wavenumbers = load_and_preprocess_data(file_path)
+    if features is None:
+        return None, None, None, None, None, None
+
+    # 2. 划分数据集（先划分，再增强训练集）
+    print("\n===== 2. 划分数据集 =====")
+    (X_train, X_val, X_test,
+     y_train, y_val, y_test,
+     idx_train, idx_val, idx_test) = split_dataset(features, labels)
+    test_sample_names = [sample_names[i] for i in idx_test]
+    n_classes = len(np.unique(labels))
+
+    # 3. 仅对训练集进行数据增强（验证集和测试集保持原始）
+    print("\n===== 3. 训练集数据增强 =====")
+    augmenter = SpectralDataAugmenter()
+    X_train_aug, y_train_aug = augmenter.augment_train_set(
+        X_train, y_train,
+        wavenumbers=wavenumbers,  # 用于导出时保留波数列名
+        augmentation_factor=augmentation_factor,
+        minority_threshold=minority_threshold,
+        export_path=os.path.join(export_path, "augmented_data") if export_augmented_data else None
+    )
+
+    # 4. 特征预处理（使用增强后的训练集拟合scaler和PCA）
+    print("\n===== 4. 特征预处理 =====")
+    X_train_scaled, X_val_scaled, X_test_scaled, scaler, pca = preprocess_features(
+        X_train_aug, X_val, X_test,  # 注意：训练集用增强后的数据，验证/测试集用原始数据
+        n_components_pca
+    )
+
+    # 5. 训练优化模型（使用增强后的训练集）
+    print("\n===== 5. 训练和优化模型 =====")
+    best_model, best_name, all_models, temp_pca_lda = train_and_optimize_model(
+        X_train_scaled, y_train_aug, X_val_scaled, y_val, n_classes
+    )
+
+    # 6. 评估最佳模型（测试集用原始数据）
+    print("\n===== 6. 评估最佳模型 =====")
+    test_metrics = evaluate_model(
+        best_model, X_test_scaled, y_test, best_name, test_sample_names, temp_pca_lda
+    )
+
+    # 评估所有模型的测试集性能，输出每个模型的混淆矩阵
+    all_test_metrics = evaluate_all_models(all_models, X_test_scaled, y_test, test_sample_names)
+
+    # 7. K折交叉验证（每折都对训练集增强，保持公平性）
+    print("\n===== 7. K折交叉验证 =====")
+    cv_metrics = k_fold_cross_validation(features, labels, n_folds, n_components_pca)
+
+    # 8. 模型鲁棒性评估
+    print("\n===== 8. 模型鲁棒性评估 =====")
+    robustness_results = evaluate_model_robustness(
+        best_model, X_test, y_test, scaler, pca, temp_pca_lda
+    )
+
+    # 9. 批量预测
+    print("\n===== 9. 批量预测 =====")
+    predictions_summary = batch_prediction(
+        best_model, scaler, X_test, y_test, pca, temp_pca_lda, evaluate_samples
+    )
+
+    # 10. 保存模型
+    print(f"\n===== 10. 保存模型 =====")
+    joblib.dump(best_model, os.path.join(save_model_path, f"best_model_{best_name}.pkl"))
+    joblib.dump(scaler, os.path.join(save_model_path, "scaler.pkl"))
+    if pca is not None:
+        joblib.dump(pca, os.path.join(save_model_path, "pca.pkl"))
+    if temp_pca_lda is not None:
+        joblib.dump(temp_pca_lda, os.path.join(save_model_path, "temp_pca_lda.pkl"))
+    print(f"模型保存路径: {save_model_path}")
+
+    # 11. 汇总结果
+    metrics_summary = {
+        'test': test_metrics,
+        'all_test_metrics': all_test_metrics,  # 保存所有模型的测试集指标
+        'cv': cv_metrics,
+        'best_model_name': best_name,
+        'predictions_summary': predictions_summary
+    }
+
+    # 12. 导出结果
+    if export_results_flag:
+        export_results(metrics_summary, robustness_results, predictions_summary, export_path)
+
+    # 13. 输出最终结果
+    print("\n===== 最终结果汇总 =====")
+    cv_best_model = max(cv_metrics.keys(), key=lambda k: np.mean(cv_metrics[k]['f1']))
+    print(f"交叉验证最佳模型: {cv_best_model}")
+    print(f"  平均准确率: {np.mean(cv_metrics[cv_best_model]['accuracy']):.4f}")
+    print(f"  平均加权F1: {np.mean(cv_metrics[cv_best_model]['f1']):.4f}")
+    print(f"\n测试集最佳模型: {best_name}")
+    print(f"  测试集准确率: {test_metrics['accuracy']:.4f}")
+    print(f"  测试集加权F1: {test_metrics['f1_weighted']:.4f}")
+    print(f"\n模型鲁棒性评分: {robustness_results['overall_robustness_score']:.4f} (满分1.0)")
+    print(f"批量预测准确率: {sum(1 for p in predictions_summary if p['is_correct']) / len(predictions_summary):.4f}")
+
+    return best_model, scaler, pca, temp_pca_lda, metrics_summary, robustness_results
+
+
+if __name__ == "__main__":
+    # 配置参数
+    data_path = "yangpin_deleted.xlsx"  # 替换为你的数据文件路径
+    n_components_pca = 50  # PCA降维维度（None则不启用）
+    n_folds = 5  # 交叉验证折数
+    save_model_path = "./hazardous_waste_models"  # 模型保存路径
+    export_path = "./hazardous_waste_results"  # 结果导出路径
+
+    # 数据增强参数
+    augmentation_factor = 2  # 基础增强倍数（2=原始1份+新增1份）
+    minority_threshold = 5  # 样本数≤此值的类视为少数类，增强倍数翻倍
+    export_augmented_data = True  # 是否导出增强后的训练集
+
+    # 配置需要预测的样本索引
+    evaluate_samples = range(10)  # 评估前10个样本
+
+    # 检查数据文件
+    if not os.path.exists(data_path):
+        print(f"错误: 找不到数据文件 '{data_path}'")
+        print("请将数据文件放在正确路径或修改代码中的data_path变量")
+    else:
+        # 执行完整流程
+        model, scaler, pca, temp_pca_lda, metrics, robustness = main(
+            data_path, n_components_pca, n_folds,
+            save_model_path, evaluate_samples,
+            export_results_flag=True,
+            export_path=export_path,
+            augmentation_factor=augmentation_factor,
+            minority_threshold=minority_threshold,
+            export_augmented_data=export_augmented_data
+        )
